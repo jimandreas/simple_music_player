@@ -44,7 +44,8 @@ fun PlayerControls(
     onVolumeDown: () -> Unit,
     modifier: Modifier = Modifier,
     isCompact: Boolean = false,
-    isCurrentTrackPlayable: Boolean = true
+    isCurrentTrackPlayable: Boolean = true,
+    volumeControlEnabled: Boolean = true
 ) {
     // Determine icon based on state and playability
     val isPlaying = playbackState == PlaybackState.PLAYING
@@ -57,6 +58,11 @@ fun PlayerControls(
         !isCurrentTrackPlayable -> "Cannot play this format"
         isPlaying -> "Pause"
         else -> "Play"
+    }
+    val volumeTint = if (volumeControlEnabled) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
     }
 
     if (isCompact) {
@@ -74,6 +80,7 @@ fun PlayerControls(
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.VolumeDown,
                     contentDescription = "Volume down",
+                    tint = volumeTint,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -138,6 +145,7 @@ fun PlayerControls(
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = "Volume up",
+                    tint = volumeTint,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -204,12 +212,14 @@ fun PlayerControls(
                 IconButton(onClick = onVolumeDown) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.VolumeDown,
-                        contentDescription = "Volume down"
+                        contentDescription = "Volume down",
+                        tint = volumeTint
                     )
                 }
 
                 LinearProgressIndicator(
                     progress = { volume },
+                    color = volumeTint,
                     modifier = Modifier
                         .width(120.dp)
                         .height(4.dp),
@@ -218,13 +228,15 @@ fun PlayerControls(
                 IconButton(onClick = onVolumeUp) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = "Volume up"
+                        contentDescription = "Volume up",
+                        tint = volumeTint
                     )
                 }
 
                 Text(
                     text = "${(volume * 100).toInt()}%",
                     style = MaterialTheme.typography.bodySmall,
+                    color = volumeTint,
                     modifier = Modifier.width(40.dp)
                 )
             }

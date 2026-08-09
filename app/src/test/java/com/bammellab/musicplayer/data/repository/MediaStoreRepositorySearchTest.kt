@@ -74,4 +74,46 @@ class MediaStoreRepositorySearchTest {
             MediaStoreRepository.matchesSearchQuery("Yesterday.mp3", "The Beatles", "Help!", "queen")
         ).isFalse()
     }
+
+    @Test
+    @DisplayName("Unaccented query matches accented title")
+    fun unaccentedQueryMatchesAccentedTitle() {
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("Ragús.mp3", "", "", "Ragus")
+        ).isTrue()
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("Clannad - Siúil a Rún.mp3", "", "", "siuil a run")
+        ).isTrue()
+    }
+
+    @Test
+    @DisplayName("Accented query matches unaccented fields")
+    fun accentedQueryMatchesUnaccentedFields() {
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("Ragus.mp3", "", "", "Ragús")
+        ).isTrue()
+    }
+
+    @Test
+    @DisplayName("Accent folding covers artist and album fields and stays case-insensitive")
+    fun accentFoldingCoversAllFields() {
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("track01.mp3", "Céline Dion", "", "CELINE")
+        ).isTrue()
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("track01.mp3", "", "Blues au Féminin", "feminin")
+        ).isTrue()
+        assertThat(
+            MediaStoreRepository.matchesSearchQuery("track01.mp3", "Señor Coconut", "", "senor")
+        ).isTrue()
+    }
+
+    @Test
+    @DisplayName("foldDiacritics strips accents but leaves base letters untouched")
+    fun foldDiacriticsStripsAccents() {
+        assertThat(MediaStoreRepository.foldDiacritics("áéíóú ÀÈÌÒÙ âêîôû äëïöü ñç"))
+            .isEqualTo("aeiou AEIOU aeiou aeiou nc")
+        assertThat(MediaStoreRepository.foldDiacritics("plain text 123"))
+            .isEqualTo("plain text 123")
+    }
 }

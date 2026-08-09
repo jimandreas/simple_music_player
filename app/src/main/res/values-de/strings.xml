@@ -11,6 +11,8 @@
     <string name="source_code_subtitle">Der Quellcode dieser App ist auf Github verfügbar. Klicken Sie hier, um zu Github zu gelangen.</string>
     <string name="version_label">Version</string>
     <string name="close">Schließen</string>
+    <string name="favorites_title">Favoriten…</string>
+    <string name="favorites_subtitle">Lieblingstitel anzeigen und abspielen.</string>
 
     <string name="about_description_text01">Simple Music Player ist eine leichte, quelloffene Android-App zum Abspielen Ihrer lokalen Musiksammlung.\n\nFunktionen:\n• Musik nach Ordnern durchsuchen\n• Zufallswiedergabe\n• Chromecast-Unterstützung zum Streamen auf Ihren Fernseher\n• Albumcover-Anzeige\n• Material Design 3 Oberfläche\n\nEntwickelt mit Jetpack Compose und für Einfachheit und Benutzerfreundlichkeit konzipiert.\n\nEntwickelt von Bammellab.</string>
 </resources>

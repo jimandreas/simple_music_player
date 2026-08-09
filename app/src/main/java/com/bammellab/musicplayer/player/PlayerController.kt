@@ -51,9 +51,10 @@ interface PlayerController {
     fun seekTo(position: Int)
 
     /**
-     * Set volume (0.0 to 1.0).
+     * Set volume (0.0 to 1.0). Returns false if the player rejected the change
+     * (e.g. a Cast target that doesn't support device volume control).
      */
-    fun setVolume(volume: Float)
+    fun setVolume(volume: Float): Boolean
 
     /**
      * Update current position. Called periodically.

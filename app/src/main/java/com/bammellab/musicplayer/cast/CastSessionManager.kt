@@ -19,7 +19,8 @@ data class CastUiState(
     val isCastAvailable: Boolean = false,
     val isCasting: Boolean = false,
     val castDeviceName: String? = null,
-    val isConnecting: Boolean = false
+    val isConnecting: Boolean = false,
+    val isVolumeControlSupported: Boolean = true
 )
 
 /**
@@ -57,7 +58,8 @@ class CastSessionManager(context: Context) {
             _castState.value = _castState.value.copy(
                 isCasting = true,
                 isConnecting = false,
-                castDeviceName = session.castDevice?.friendlyName
+                castDeviceName = session.castDevice?.friendlyName,
+                isVolumeControlSupported = true
             )
         }
 
@@ -67,7 +69,8 @@ class CastSessionManager(context: Context) {
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
-                castDeviceName = null
+                castDeviceName = null,
+                isVolumeControlSupported = true
             )
         }
 
@@ -81,7 +84,8 @@ class CastSessionManager(context: Context) {
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
-                castDeviceName = null
+                castDeviceName = null,
+                isVolumeControlSupported = true
             )
         }
 
@@ -96,7 +100,8 @@ class CastSessionManager(context: Context) {
             _castState.value = _castState.value.copy(
                 isCasting = true,
                 isConnecting = false,
-                castDeviceName = session.castDevice?.friendlyName
+                castDeviceName = session.castDevice?.friendlyName,
+                isVolumeControlSupported = true
             )
         }
 
@@ -106,7 +111,8 @@ class CastSessionManager(context: Context) {
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
-                castDeviceName = null
+                castDeviceName = null,
+                isVolumeControlSupported = true
             )
         }
 
@@ -129,7 +135,8 @@ class CastSessionManager(context: Context) {
                 currentSession = session
                 _castState.value = _castState.value.copy(
                     isCasting = true,
-                    castDeviceName = session.castDevice?.friendlyName
+                    castDeviceName = session.castDevice?.friendlyName,
+                    isVolumeControlSupported = true
                 )
             }
 
@@ -141,6 +148,17 @@ class CastSessionManager(context: Context) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize Cast", e)
+        }
+    }
+
+    /**
+     * The Cast SDK exposes no capability flag for device volume support, so this is
+     * set reactively: [CastRemotePlayer] calls it when session.setVolume() throws,
+     * which some fixed-volume/line-out Cast targets do.
+     */
+    fun reportVolumeControlUnsupported() {
+        if (_castState.value.isVolumeControlSupported) {
+            _castState.value = _castState.value.copy(isVolumeControlSupported = false)
         }
     }
 

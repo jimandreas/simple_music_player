@@ -35,7 +35,8 @@ private const val SOURCE_CODE_URL = "https://github.com/bammellab/simple_music_p
 @Composable
 fun AboutDialog(
     onDismiss: () -> Unit,
-    onShowDescription: () -> Unit
+    onShowDescription: () -> Unit,
+    onShowFavorites: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -63,6 +64,14 @@ fun AboutDialog(
                     title = stringResource(R.string.about_this_app),
                     subtitle = stringResource(R.string.about_this_app_subtitle),
                     onClick = onShowDescription
+                )
+
+                HorizontalDivider(color = Color(0xFF505050))
+
+                AboutMenuItem(
+                    title = stringResource(R.string.favorites_title),
+                    subtitle = stringResource(R.string.favorites_subtitle),
+                    onClick = onShowFavorites
                 )
 
                 HorizontalDivider(color = Color(0xFF505050))

@@ -7,7 +7,9 @@ import com.bammellab.musicplayer.cast.AudioStreamServer
 import com.bammellab.musicplayer.cast.CastRemotePlayer
 import com.bammellab.musicplayer.cast.CastSessionManager
 import com.bammellab.musicplayer.cast.CastUiState
+import com.bammellab.musicplayer.data.FavoritesStore
 import com.bammellab.musicplayer.data.model.AudioFile
+import com.bammellab.musicplayer.data.model.FavoriteItem
 import com.bammellab.musicplayer.data.model.FolderNode
 import com.bammellab.musicplayer.data.model.MusicFolder
 import com.bammellab.musicplayer.data.model.SingleTrackItem
@@ -50,8 +52,15 @@ data class MusicPlayerUiState(
     // Search: scoped to the current browse subtree, ephemeral (not persisted)
     val isSearchActive: Boolean = false,
     val searchQuery: String = "",
-    val searchResults: List<SingleTrackItem> = emptyList()
+    val searchResults: List<SingleTrackItem> = emptyList(),
+    // Favorites: favoriteKey (folderPath/displayName) -> note ("" = no note)
+    val favorites: Map<String, String> = emptyMap(),
+    // False when casting to a device that doesn't support volume control
+    val volumeControlEnabled: Boolean = true
 ) {
+    fun isFavorite(track: AudioFile?): Boolean =
+        track != null && favorites.containsKey(FavoritesStore.keyFor(track.folderPath, track.displayName))
+
     val currentTrack: AudioFile?
         get() = if (currentTrackIndex in audioFiles.indices) audioFiles[currentTrackIndex] else null
 
@@ -123,6 +132,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     private var allFilesMap: Map<String, List<AudioFile>> = emptyMap()
 
     private val shuffleTracker = ShuffleTracker(application)
+    private val favoritesStore = FavoritesStore(application)
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _uiState = MutableStateFlow(MusicPlayerUiState())
@@ -152,7 +162,10 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
         castPlayer.setOnCompletionListener { playNext() }
 
         // Sync displayed volume with actual system music volume
-        _uiState.value = _uiState.value.copy(volume = getSystemVolume())
+        _uiState.value = _uiState.value.copy(
+            volume = getSystemVolume(),
+            favorites = favoritesStore.all()
+        )
 
         // Observe cast state changes
         startCastStateObserver()
@@ -166,15 +179,84 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun startCastStateObserver() {
         castStateObserverJob = viewModelScope.launch {
+            // Deliberately starts false even if a session already exists, so the
+            // first emission of an already-active session still starts the server.
+            var wasCasting = false
             castState.collect { state ->
-                if (state.isCasting) {
-                    // Started casting - start HTTP server
+                _uiState.value = _uiState.value.copy(
+                    volumeControlEnabled = !state.isCasting || state.isVolumeControlSupported
+                )
+                if (state.isCasting && !wasCasting) {
                     startStreamServer()
-                } else {
-                    // Stopped casting - stop HTTP server
+                    transferPlaybackToCast()
+                } else if (!state.isCasting && wasCasting) {
+                    transferPlaybackToLocal()
                     stopStreamServer()
                 }
+                wasCasting = state.isCasting
             }
+        }
+    }
+
+    /**
+     * Move in-progress local playback onto a newly connected Cast device.
+     * Without this, connecting only flips [activePlayer]: the local MediaPlayer
+     * keeps playing out of the phone while the Cast device stays silent — and a
+     * subsequent play tap would start the cast on top of the still-running local
+     * player.
+     */
+    private fun transferPlaybackToCast() {
+        val track = _uiState.value.currentTrack ?: return
+        val localState = localPlayer.playbackState.value
+        if (localState != PlaybackState.PLAYING && localState != PlaybackState.PAUSED) return
+
+        val positionMs = localPlayer.currentPosition.value
+        localPlayer.release()
+        castPlayer.playAudioFile(
+            track,
+            startPositionMs = positionMs.toLong(),
+            autoPlay = localState == PlaybackState.PLAYING
+        )
+        if (castState.value.isVolumeControlSupported) {
+            castPlayer.setVolume(_uiState.value.volume)
+        }
+        if (localState == PlaybackState.PLAYING) {
+            startPositionUpdates()
+        } else {
+            stopPositionUpdates()
+            _playbackState.value = PlaybackState.PAUSED
+            _currentPosition.value = positionMs
+        }
+    }
+
+    /**
+     * Bring playback back to the phone when the Cast session ends. The track is
+     * prepared locally *paused* at the last cast position (rather than auto-playing)
+     * so the phone speaker doesn't unexpectedly start blaring; play resumes from
+     * that position on the next play tap.
+     */
+    private fun transferPlaybackToLocal() {
+        val castPlaybackState = castPlayer.playbackState.value
+        val positionMs = castPlayer.currentPosition.value
+        castPlayer.release()
+        stopPositionUpdates()
+
+        val track = _uiState.value.currentTrack
+        if (track != null &&
+            (castPlaybackState == PlaybackState.PLAYING || castPlaybackState == PlaybackState.PAUSED)
+        ) {
+            localPlayer.play(
+                track.uri,
+                startPositionMs = positionMs,
+                autoPlay = false,
+                fallbackDurationMs = track.duration.toInt()
+            )
+            _playbackState.value = PlaybackState.PAUSED
+            _currentPosition.value = positionMs
+        } else {
+            _playbackState.value = PlaybackState.IDLE
+            _currentPosition.value = 0
+            _duration.value = 0
         }
     }
 
@@ -548,8 +630,9 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
 
     /**
      * Load all singles as a playlist and start playing from startIndex.
+     * [playlistLabel] overrides the header text (e.g. "Favorites"); defaults to the browse path.
      */
-    fun playAllSinglesFrom(singles: List<SingleTrackItem>, startIndex: Int) {
+    fun playAllSinglesFrom(singles: List<SingleTrackItem>, startIndex: Int, playlistLabel: String? = null) {
         if (startIndex !in singles.indices) return
         viewModelScope.launch {
             stopPositionUpdates()
@@ -564,7 +647,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.value = currentState.copy(
                 audioFiles = files,
                 selectedFolderPath = currentState.currentBrowsePath,
-                selectedFolderName = currentState.currentBrowseDisplayPath,
+                selectedFolderName = playlistLabel ?: currentState.currentBrowseDisplayPath,
                 currentTrackIndex = startIndex,
                 showFolderBrowser = false
             )
@@ -575,6 +658,59 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             shuffleTracker.initialize(null, files.size)
             playTrack(startIndex)
         }
+    }
+
+    /**
+     * Toggle favorite status of the given track (new favorites start with no note).
+     */
+    fun toggleFavorite(track: AudioFile) {
+        val key = FavoritesStore.keyFor(track.folderPath, track.displayName)
+        if (favoritesStore.contains(key)) {
+            favoritesStore.remove(key)
+        } else {
+            favoritesStore.set(key, "")
+        }
+        _uiState.value = _uiState.value.copy(favorites = favoritesStore.all())
+    }
+
+    /**
+     * Remove a favorite by key; its note is deleted with it.
+     */
+    fun removeFavorite(key: String) {
+        favoritesStore.remove(key)
+        _uiState.value = _uiState.value.copy(favorites = favoritesStore.all())
+    }
+
+    /**
+     * Set (or clear, with "") the note attached to an existing favorite.
+     */
+    fun setFavoriteNote(key: String, note: String) {
+        favoritesStore.set(key, note)
+        _uiState.value = _uiState.value.copy(favorites = favoritesStore.all())
+    }
+
+    /**
+     * Resolve stored favorite keys against the loaded library. Favorites whose files
+     * are missing (e.g. removed SD card) are skipped in display but kept in the store,
+     * so they reappear if the files come back after a rescan.
+     */
+    fun resolveFavorites(): List<FavoriteItem> {
+        val state = _uiState.value
+        return state.favorites.mapNotNull { (key, note) ->
+            val (folderPath, displayName) = FavoritesStore.splitKey(key)
+            val file = allFilesMap[folderPath]?.firstOrNull { it.displayName == displayName }
+                ?: return@mapNotNull null
+            val node = state.folderTree?.let { mediaStoreRepository.findNodeAtPath(it, folderPath) }
+                ?: FolderNode(folderPath, java.io.File(folderPath).name, 0, 0, null, emptyList())
+            FavoriteItem(key, note, SingleTrackItem(file, node))
+        }.sortedBy { it.item.audioFile.songTitle.lowercase() }
+    }
+
+    /**
+     * Play the favorites list as the active playlist, starting at startIndex.
+     */
+    fun playFavorites(items: List<SingleTrackItem>, startIndex: Int) {
+        playAllSinglesFrom(items, startIndex, playlistLabel = "Favorites")
     }
 
     /**
@@ -707,16 +843,25 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
         val audioFile = files[index]
 
         if (castState.value.isCasting) {
-            // Play on Chromecast
+            // Play on Chromecast. Silence the local player first — both players
+            // must never sound at once (e.g. local playback that predates the
+            // cast session connecting).
+            localPlayer.release()
             castPlayer.playAudioFile(audioFile)
         } else {
-            // Play locally
-            localPlayer.play(audioFile.uri)
+            // Play locally; MediaStore duration covers files where MediaPlayer
+            // can't determine the duration itself.
+            localPlayer.play(
+                audioFile.uri,
+                startPositionMs = 0,
+                autoPlay = true,
+                fallbackDurationMs = audioFile.duration.toInt()
+            )
         }
 
         // For cast, apply stored volume to the Cast session.
         // For local, volume is managed system-wide via AudioManager.
-        if (castState.value.isCasting) {
+        if (castState.value.isCasting && castState.value.isVolumeControlSupported) {
             castPlayer.setVolume(_uiState.value.volume)
         }
         startPositionUpdates()
@@ -804,9 +949,16 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
 
     fun volumeUp() {
         if (castState.value.isCasting) {
+            if (!castState.value.isVolumeControlSupported) {
+                showVolumeUnsupportedMessage()
+                return
+            }
             val newVolume = (_uiState.value.volume + 0.1f).coerceAtMost(1f)
-            castPlayer.setVolume(newVolume)
-            _uiState.value = _uiState.value.copy(volume = newVolume)
+            if (castPlayer.setVolume(newVolume)) {
+                _uiState.value = _uiState.value.copy(volume = newVolume)
+            } else {
+                showVolumeUnsupportedMessage()
+            }
         } else {
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
             _uiState.value = _uiState.value.copy(volume = getSystemVolume())
@@ -815,13 +967,26 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
 
     fun volumeDown() {
         if (castState.value.isCasting) {
+            if (!castState.value.isVolumeControlSupported) {
+                showVolumeUnsupportedMessage()
+                return
+            }
             val newVolume = (_uiState.value.volume - 0.1f).coerceAtLeast(0f)
-            castPlayer.setVolume(newVolume)
-            _uiState.value = _uiState.value.copy(volume = newVolume)
+            if (castPlayer.setVolume(newVolume)) {
+                _uiState.value = _uiState.value.copy(volume = newVolume)
+            } else {
+                showVolumeUnsupportedMessage()
+            }
         } else {
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
             _uiState.value = _uiState.value.copy(volume = getSystemVolume())
         }
+    }
+
+    private fun showVolumeUnsupportedMessage() {
+        _uiState.value = _uiState.value.copy(
+            errorMessage = "This Cast device doesn't support volume control"
+        )
     }
 
     fun seekTo(position: Int) {

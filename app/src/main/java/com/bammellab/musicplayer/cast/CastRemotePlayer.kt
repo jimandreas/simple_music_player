@@ -60,7 +60,17 @@ class CastRemotePlayer(
         val client = getRemoteMediaClient() ?: return
         val mediaStatus = client.mediaStatus ?: return
 
-        _duration.value = (mediaStatus.mediaInfo?.streamDuration ?: 0L).toInt()
+        // Some files (e.g. VBR MP3s without a valid duration header) make the
+        // receiver report an unknown streamDuration (null or MediaInfo.UNKNOWN_DURATION,
+        // -1) on some or all status ticks even though playback is fine. Falling back
+        // to 0 in that case would freeze the UI at 00:00 for the whole track, so prefer
+        // the duration already known locally from MediaStore instead.
+        val reportedDuration = mediaStatus.mediaInfo?.streamDuration ?: -1L
+        _duration.value = if (reportedDuration > 0) {
+            reportedDuration.toInt()
+        } else {
+            currentAudioFile?.duration?.toInt() ?: 0
+        }
         _currentPosition.value = client.approximateStreamPosition.toInt()
 
         val playerState = mediaStatus.playerState
@@ -72,9 +82,10 @@ class CastRemotePlayer(
             MediaStatus.PLAYER_STATE_PLAYING -> PlaybackState.PLAYING
             MediaStatus.PLAYER_STATE_PAUSED -> PlaybackState.PAUSED
             MediaStatus.PLAYER_STATE_BUFFERING -> PlaybackState.PLAYING
-            MediaStatus.PLAYER_STATE_IDLE -> {
-                if (idleReason == MediaStatus.IDLE_REASON_FINISHED) PlaybackState.STOPPED
-                else PlaybackState.IDLE
+            MediaStatus.PLAYER_STATE_IDLE -> when (idleReason) {
+                MediaStatus.IDLE_REASON_FINISHED -> PlaybackState.STOPPED
+                MediaStatus.IDLE_REASON_ERROR -> PlaybackState.ERROR
+                else -> PlaybackState.IDLE
             }
             else -> PlaybackState.IDLE
         }
@@ -88,13 +99,17 @@ class CastRemotePlayer(
     /**
      * Play an audio file on the Cast device.
      * Registers the file with the HTTP server and sends the URL to Cast.
+     * [startPositionMs] > 0 starts mid-track (used when handing over playback that
+     * was already running locally); [autoPlay] = false loads the track paused.
      */
-    fun playAudioFile(audioFile: AudioFile) {
+    fun playAudioFile(audioFile: AudioFile, startPositionMs: Long = 0L, autoPlay: Boolean = true) {
         currentAudioFile = audioFile
-        play(audioFile.uri)
+        load(audioFile.uri, startPositionMs, autoPlay)
     }
 
-    override fun play(uri: Uri) {
+    override fun play(uri: Uri) = load(uri, startPositionMs = 0L, autoPlay = true)
+
+    private fun load(uri: Uri, startPositionMs: Long, autoPlay: Boolean) {
         val client = getRemoteMediaClient()
         if (client == null) {
             Log.e(TAG, "No remote media client available")
@@ -104,6 +119,11 @@ class CastRemotePlayer(
 
         // Register callback
         client.registerCallback(remoteMediaClientCallback)
+
+        // The server is normally started by the ViewModel's cast-state observer, but
+        // that runs asynchronously — make sure it's up before building the URL, or
+        // the stream URL would get an invalid port and the load would fail silently.
+        audioStreamServer.ensureStarted()
 
         // Register file with HTTP server to get streamable URL
         val streamUrl = audioStreamServer.registerFile(uri)
@@ -130,23 +150,34 @@ class CastRemotePlayer(
             }
         }
 
-        // Build media info
-        val mediaInfo = MediaInfo.Builder(streamUrl)
+        // Build media info. Passing the duration known from MediaStore lets the
+        // receiver show a working progress bar even for files whose duration it
+        // cannot determine from the stream itself.
+        val mediaInfoBuilder = MediaInfo.Builder(streamUrl)
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(getMimeType(uri))
             .setMetadata(metadata)
-            .build()
+        currentAudioFile?.duration?.takeIf { it > 0 }?.let { mediaInfoBuilder.setStreamDuration(it) }
+        val mediaInfo = mediaInfoBuilder.build()
 
         // Load and play
         val loadRequest = MediaLoadRequestData.Builder()
             .setMediaInfo(mediaInfo)
-            .setAutoplay(true)
+            .setAutoplay(autoPlay)
+            .setCurrentTime(startPositionMs)
             .build()
 
-        client.load(loadRequest)
-            .addStatusListener { }
+        client.load(loadRequest).setResultCallback { result ->
+            if (!result.status.isSuccess) {
+                Log.e(TAG, "Cast load failed: ${result.status}")
+                _playbackState.value = PlaybackState.ERROR
+            }
+        }
 
-        _playbackState.value = PlaybackState.PLAYING
+        if (startPositionMs > 0) {
+            _currentPosition.value = startPositionMs.toInt()
+        }
+        _playbackState.value = if (autoPlay) PlaybackState.PLAYING else PlaybackState.PAUSED
     }
 
     private fun getMimeType(uri: Uri): String {
@@ -193,12 +224,20 @@ class CastRemotePlayer(
         _currentPosition.value = position
     }
 
-    override fun setVolume(volume: Float) {
+    /**
+     * Sets device volume on the Cast session. Returns false if the target device
+     * rejected the change (some fixed-volume/line-out Cast targets do), in which
+     * case the caller should stop trying and surface that to the user.
+     */
+    override fun setVolume(volume: Float): Boolean {
         val session = castSessionManager.getCurrentSession()
-        try {
+        return try {
             session?.volume = volume.toDouble()
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Error setting volume", e)
+            castSessionManager.reportVolumeControlUnsupported()
+            false
         }
     }
 

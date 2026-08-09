@@ -103,4 +103,14 @@ class AudioFileTitleParsingTest {
         assertThat(AudioFile.parseSongTitle("Artist - Album - .mp3"))
             .isEqualTo("Artist - Album - ")
     }
+
+    @Test
+    @DisplayName("hasArtistAlbumSongFormat is true only for three-part names")
+    fun hasArtistAlbumSongFormat() {
+        assertThat(AudioFile.hasArtistAlbumSongFormat("Radiohead - OK Computer - Karma Police.mp3"))
+            .isTrue()
+        assertThat(AudioFile.hasArtistAlbumSongFormat("Radiohead - Karma Police.mp3")).isFalse()
+        assertThat(AudioFile.hasArtistAlbumSongFormat("Karma Police.mp3")).isFalse()
+        assertThat(AudioFile.hasArtistAlbumSongFormat("Artist - Album - Some - Song.mp3")).isTrue()
+    }
 }

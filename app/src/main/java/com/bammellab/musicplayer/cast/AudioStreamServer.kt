@@ -34,6 +34,22 @@ class AudioStreamServer(
     private val registeredFiles = mutableMapOf<String, Uri>()
 
     /**
+     * Start the server if it isn't already running. Safe to call repeatedly.
+     * Closes the gap between a Cast session starting and the ViewModel's
+     * asynchronous cast-state observer starting the server: registering a file
+     * before the server is up would bake an invalid port into the stream URL.
+     */
+    fun ensureStarted() {
+        if (!isAlive) {
+            try {
+                start()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start stream server", e)
+            }
+        }
+    }
+
+    /**
      * Register an audio file for streaming and get its HTTP URL.
      */
     fun registerFile(uri: Uri): String {

@@ -27,6 +27,9 @@ data class AudioFile(
     /** Album from the filename convention, falling back to MediaStore metadata. */
     val displayAlbum: String? by lazy { parseAlbum(displayName, album) }
 
+    /** True when the filename parses as "artist - album - song" (all three parts present). */
+    val isArtistAlbumSongFormat: Boolean by lazy { hasArtistAlbumSongFormat(displayName) }
+
     val formattedDuration: String
         get() {
             if (duration <= 0) return "--:--"
@@ -71,6 +74,9 @@ data class AudioFile(
         // limit = 3 keeps any further " - " occurrences inside the song part
         private fun nameParts(displayName: String): List<String> =
             stripExtension(displayName).split(" - ", limit = 3)
+
+        fun hasArtistAlbumSongFormat(displayName: String): Boolean =
+            nameParts(displayName).size == 3
 
         fun parseSongTitle(displayName: String): String {
             val parts = nameParts(displayName)

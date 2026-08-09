@@ -35,7 +35,16 @@ class AudioPlayerManager(private val context: Context) : PlayerController {
         onCompletionCallback = listener
     }
 
-    override fun play(uri: Uri) {
+    override fun play(uri: Uri) = play(uri, startPositionMs = 0, autoPlay = true, fallbackDurationMs = 0)
+
+    /**
+     * Prepare [uri] and either start playing or wait in PAUSED ([autoPlay] = false).
+     * [startPositionMs] > 0 seeks before starting — used when a Cast session hands
+     * playback back to the phone. [fallbackDurationMs] (from MediaStore) covers files
+     * whose duration MediaPlayer cannot determine (it reports 0 or -1 for e.g. VBR
+     * MP3s without a Xing header).
+     */
+    fun play(uri: Uri, startPositionMs: Int, autoPlay: Boolean, fallbackDurationMs: Int) {
         release()
 
         mediaPlayer = MediaPlayer().apply {
@@ -48,12 +57,19 @@ class AudioPlayerManager(private val context: Context) : PlayerController {
 
             try {
                 setDataSource(context, uri)
-                prepareAsync()
 
                 setOnPreparedListener { mp ->
-                    _duration.value = mp.duration
-                    mp.start()
-                    _playbackState.value = PlaybackState.PLAYING
+                    _duration.value = if (mp.duration > 0) mp.duration else fallbackDurationMs
+                    if (startPositionMs > 0) {
+                        mp.seekTo(startPositionMs)
+                        _currentPosition.value = startPositionMs
+                    }
+                    if (autoPlay) {
+                        mp.start()
+                        _playbackState.value = PlaybackState.PLAYING
+                    } else {
+                        _playbackState.value = PlaybackState.PAUSED
+                    }
                 }
 
                 setOnCompletionListener {
@@ -65,6 +81,8 @@ class AudioPlayerManager(private val context: Context) : PlayerController {
                     _playbackState.value = PlaybackState.ERROR
                     true
                 }
+
+                prepareAsync()
             } catch (e: Exception) {
                 _playbackState.value = PlaybackState.ERROR
             }
@@ -91,14 +109,20 @@ class AudioPlayerManager(private val context: Context) : PlayerController {
 
     override fun stop() {
         mediaPlayer?.let {
-            it.stop()
+            try {
+                it.stop()
+            } catch (e: IllegalStateException) {
+                // stop() is invalid while prepareAsync() is still in flight; the
+                // player is released on the next play() anyway.
+            }
             _playbackState.value = PlaybackState.STOPPED
         }
     }
 
-    override fun setVolume(volume: Float) {
+    override fun setVolume(volume: Float): Boolean {
         val clampedVolume = volume.coerceIn(0f, 1f)
         mediaPlayer?.setVolume(clampedVolume, clampedVolume)
+        return true
     }
 
     override fun seekTo(position: Int) {

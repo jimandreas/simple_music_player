@@ -62,6 +62,7 @@ import com.bammellab.musicplayer.player.PlaybackState
 import com.bammellab.musicplayer.ui.components.AboutDescriptionDialog
 import com.bammellab.musicplayer.ui.components.AboutDialog
 import com.bammellab.musicplayer.ui.components.CastButton
+import com.bammellab.musicplayer.ui.components.FavoritesDialog
 import com.bammellab.musicplayer.ui.components.FileListView
 import com.bammellab.musicplayer.ui.components.FolderListView
 import com.bammellab.musicplayer.ui.components.MusicLoadingIndicator
@@ -102,6 +103,7 @@ fun MusicPlayerScreen(
     val folderListState = rememberLazyListState()
     var showAboutDialog by remember { mutableStateOf(false) }
     var showAboutDescriptionDialog by remember { mutableStateOf(false) }
+    var showFavoritesDialog by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -316,6 +318,7 @@ fun MusicPlayerScreen(
                         onShuffleToggle = { viewModel.toggleShuffle() },
                         onVolumeUp = { viewModel.volumeUp() },
                         onVolumeDown = { viewModel.volumeDown() },
+                        onToggleFavorite = { uiState.currentTrack?.let { viewModel.toggleFavorite(it) } },
                         isRefreshing = uiState.isRefreshing,
                         onRefresh = { viewModel.refreshCurrentView() },
                         modifier = Modifier
@@ -337,6 +340,7 @@ fun MusicPlayerScreen(
                         onShuffleToggle = { viewModel.toggleShuffle() },
                         onVolumeUp = { viewModel.volumeUp() },
                         onVolumeDown = { viewModel.volumeDown() },
+                        onToggleFavorite = { uiState.currentTrack?.let { viewModel.toggleFavorite(it) } },
                         isRefreshing = uiState.isRefreshing,
                         onRefresh = { viewModel.refreshCurrentView() },
                         modifier = Modifier
@@ -353,6 +357,10 @@ fun MusicPlayerScreen(
                 onShowDescription = {
                     showAboutDialog = false
                     showAboutDescriptionDialog = true
+                },
+                onShowFavorites = {
+                    showAboutDialog = false
+                    showFavoritesDialog = true
                 }
             )
         }
@@ -363,6 +371,22 @@ fun MusicPlayerScreen(
                     showAboutDescriptionDialog = false
                     showAboutDialog = true
                 }
+            )
+        }
+        if (showFavoritesDialog) {
+            val favoriteItems = remember(uiState.favorites, uiState.folderTree) {
+                viewModel.resolveFavorites()
+            }
+            FavoritesDialog(
+                favorites = favoriteItems,
+                currentPlayingUri = uiState.currentTrack?.uri,
+                onPlay = { index ->
+                    viewModel.playFavorites(favoriteItems.map { it.item }, index)
+                    showFavoritesDialog = false
+                },
+                onRemove = { viewModel.removeFavorite(it) },
+                onSaveNote = { key, note -> viewModel.setFavoriteNote(key, note) },
+                onDismiss = { showFavoritesDialog = false }
             )
         }
     }
@@ -592,6 +616,7 @@ private fun PortraitLayout(
     onShuffleToggle: () -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onToggleFavorite: () -> Unit,
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit = {}
 ) {
@@ -630,7 +655,9 @@ private fun PortraitLayout(
                 currentTrack = uiState.currentTrack,
                 currentPosition = currentPosition,
                 duration = duration,
-                onSeek = onSeek
+                onSeek = onSeek,
+                isFavorite = uiState.isFavorite(uiState.currentTrack),
+                onToggleFavorite = onToggleFavorite
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -645,7 +672,8 @@ private fun PortraitLayout(
                 onShuffleToggle = onShuffleToggle,
                 onVolumeUp = onVolumeUp,
                 onVolumeDown = onVolumeDown,
-                isCurrentTrackPlayable = uiState.currentTrack?.isPlayable ?: true
+                isCurrentTrackPlayable = uiState.currentTrack?.isPlayable ?: true,
+                volumeControlEnabled = uiState.volumeControlEnabled
             )
         }
     }
@@ -668,6 +696,7 @@ private fun LandscapeLayout(
     onShuffleToggle: () -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onToggleFavorite: () -> Unit,
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit = {}
 ) {
@@ -714,7 +743,9 @@ private fun LandscapeLayout(
                 currentPosition = currentPosition,
                 duration = duration,
                 onSeek = onSeek,
-                isCompact = !isTablet
+                isCompact = !isTablet,
+                isFavorite = uiState.isFavorite(uiState.currentTrack),
+                onToggleFavorite = onToggleFavorite
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -730,7 +761,8 @@ private fun LandscapeLayout(
                 onVolumeUp = onVolumeUp,
                 onVolumeDown = onVolumeDown,
                 isCompact = !isTablet,
-                isCurrentTrackPlayable = uiState.currentTrack?.isPlayable ?: true
+                isCurrentTrackPlayable = uiState.currentTrack?.isPlayable ?: true,
+                volumeControlEnabled = uiState.volumeControlEnabled
             )
         }
     }

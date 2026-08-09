@@ -45,23 +45,24 @@ This is an Android music player app using Jetpack Compose and MVVM architecture 
 - **ViewModel** (`MusicPlayerViewModel`): Central business logic hub. Manages UI state via `MusicPlayerUiState` data class and `StateFlow`. Handles hierarchical folder browsing, track playback, shuffle logic, volume control, and player switching between local and cast playback.
 
 - **Data Layer** (`data/`):
-  - `MediaStoreRepository`: Queries MediaStore for all audio files, groups by folder path, and builds a `FolderNode` tree. Also provides `findNodeAtPath`, `getChildrenAtPath`, `getParentPath`, `collectLeafTracksIfSinglesThresholdMet`, and `searchTracks` helpers.
-  - `AudioFile`: Data class with uri, displayName, mimeType, duration, albumId, albumArtUri, artist, album, folderPath. Has computed `isPlayable` (returns false for WMA, ASF, M4P) and `formattedDuration`. Also parses "artist - album - song" filenames via pure companion functions (`parseSongTitle`, `parseArtist`, `parseAlbum`, `stripExtension` — kept Android-free for JVM unit testing) exposed as cached instance properties `songTitle`, `displayArtist`, `displayAlbum`; parsing splits on `" - "` with limit 3 (extra " - " stays in the song title) and falls back to the extension-stripped name / MediaStore tags (`"<unknown>"` treated as absent).
+  - `MediaStoreRepository`: Queries MediaStore for all audio files, groups by folder path, and builds a `FolderNode` tree. Also provides `findNodeAtPath`, `getChildrenAtPath`, `getParentPath`, `collectLeafTracksIfSinglesThresholdMet`, and `searchTracks` helpers. Rows where MediaStore reports `DURATION ≤ 0` (scanner couldn't parse the file, e.g. VBR MP3s without a Xing header) get their duration recovered via `MediaMetadataRetriever`, capped at 50 recoveries per scan so a badly-scanned library can't stall loading. `getFilesForFolder` sorts tracks by filename by default, but when every file in the folder parses as "artist - album - song" (see `AudioFile.isArtistAlbumSongFormat`), it sorts by artist then album then song instead, since raw filename order in that case is usually just scan/import order.
+  - `AudioFile`: Data class with uri, displayName, mimeType, duration, albumId, albumArtUri, artist, album, folderPath. Has computed `isPlayable` (returns false for WMA, ASF, M4P) and `formattedDuration`. Also parses "artist - album - song" filenames via pure companion functions (`parseSongTitle`, `parseArtist`, `parseAlbum`, `stripExtension`, `hasArtistAlbumSongFormat` — kept Android-free for JVM unit testing) exposed as cached instance properties `songTitle`, `displayArtist`, `displayAlbum`, `isArtistAlbumSongFormat`; parsing splits on `" - "` with limit 3 (extra " - " stays in the song title) and falls back to the extension-stripped name / MediaStore tags (`"<unknown>"` treated as absent).
   - `MusicFolder`: Flat folder model used alongside the tree for quick lookup.
   - `FolderNode`: Tree node for hierarchical browsing — has `path`, `name` (human-friendly), `directTrackCount`, `totalTrackCount`, `albumArtUri`, `children`. `hasDirectMusic` and `hasChildren` drive navigation decisions.
   - `SingleTrackItem`: Pairs an `AudioFile` with its `FolderNode`; used for the All Tracks flat view.
   - `AlbumArtFetcher`: Custom Coil fetcher for album art (MediaStore URIs and embedded art).
 
 - **Player Abstraction** (`PlayerController` interface): Defines common playback operations (play, pause, resume, stop, seek, setVolume, updateCurrentPosition). Two implementations:
-  - `AudioPlayerManager`: Local MediaPlayer wrapper.
-  - `CastRemotePlayer`: Chromecast playback via Google Cast SDK.
+  - `AudioPlayerManager`: Local MediaPlayer wrapper. Besides the interface `play(uri)`, has `play(uri, startPositionMs, autoPlay, fallbackDurationMs)`: `startPositionMs` seeks before starting, `autoPlay = false` prepares in PAUSED (used for cast→local handback), and `fallbackDurationMs` (MediaStore duration) is used when `MediaPlayer.getDuration()` reports ≤ 0 (VBR MP3s without a Xing header). `stop()` tolerates being called while `prepareAsync()` is still in flight.
+  - `CastRemotePlayer`: Chromecast playback via Google Cast SDK. `playAudioFile(file, startPositionMs, autoPlay)` supports mid-track loads for local→cast handoff; the load request carries `setCurrentTime`/`setAutoplay` and, when known, `setStreamDuration` from MediaStore so the receiver gets a working progress bar for files it can't parse a duration from. Load results are checked via `setResultCallback` (failure → `PlaybackState.ERROR`), and `IDLE_REASON_ERROR` maps to ERROR rather than IDLE.
 
 - **Shuffle** (`ShuffleTracker`): Persists shuffle state in SharedPreferences. Tracks which indices have been played (as a comma-separated set) so all tracks play once before repeating. `initialize()` resets if the folder changes.
 
 - **Cast System** (`cast/`): Components for Chromecast support:
   - `CastSessionManager`: Manages Cast sessions and device discovery; exposes `castState: StateFlow<CastUiState>`.
   - `CastRemotePlayer`: Implements `PlayerController` for remote playback.
-  - `AudioStreamServer`: NanoHTTPD server that bridges content:// URIs to HTTP endpoints for Cast devices. Uses a session token for basic access control. Port is auto-assigned (0).
+  - `AudioStreamServer`: NanoHTTPD server that bridges content:// URIs to HTTP endpoints for Cast devices. Uses a session token for basic access control. Port is auto-assigned (0). `ensureStarted()` starts it on demand — `CastRemotePlayer.load` calls it before registering a file, because the ViewModel's cast-state observer starts the server asynchronously and a URL built before startup would carry an invalid port.
+  - **Playback handoff** (`MusicPlayerViewModel.startCastStateObserver`): tracks `isCasting` edges. On connect, `transferPlaybackToCast()` releases the local player and reloads the current track on the Cast device at the captured position (preserving playing/paused) — without this the app *says* it's casting while audio keeps playing locally, and both players can end up sounding at once. On disconnect, `transferPlaybackToLocal()` prepares the track locally **paused** at the last cast position (no surprise audio from the phone speaker). `playTrack()` also releases the local player before any cast load as a belt-and-braces guard.
 
 - **UI** (`ui/`): Jetpack Compose components that observe ViewModel state. `MusicPlayerScreen` is the main composable with four modes:
   - Permission request UI (first launch)
@@ -95,9 +96,18 @@ For libraries with many single-track leaf directories (e.g. iTunes singles colle
 
 Search is scoped to the folder subtree currently being browsed (`currentBrowsePath`), not the whole library:
 - A search icon in the `TopAppBar` (`MusicPlayerScreen`) swaps the title into a text field and opens the keyboard. A second `BackHandler`, registered after the folder-navigation one, closes search first on system back while it's active.
-- `MediaStoreRepository.searchTracks(node, allFiles, query)` walks every node in the given subtree (not just leaves, unlike `collectLeafTracksIfSinglesThresholdMet`) and matches each track's `displayName`, `artist`, and `album` case-insensitively via the pure `matchesSearchQuery` helper. Results are returned as `List<SingleTrackItem>` so they reuse `SinglesListView` for rendering and `playAllSinglesFrom` for playback.
+- `MediaStoreRepository.searchTracks(node, allFiles, query)` walks every node in the given subtree (not just leaves, unlike `collectLeafTracksIfSinglesThresholdMet`) and matches each track's `displayName`, `artist`, and `album` case- and accent-insensitively via the pure `matchesSearchQuery` helper ("Ragus" matches "Ragús"; diacritics are folded with `Normalizer` NFD + combining-mark stripping in `foldDiacritics`). Results are returned as `List<SingleTrackItem>` so they reuse `SinglesListView` for rendering and `playAllSinglesFrom` for playback.
 - `MusicPlayerViewModel.updateSearchQuery()` debounces input (~300ms) and resolves the scope node from `currentBrowsePath` — not `selectedFolderPath`. Because tapping into a leaf folder with direct music jumps straight to playback without updating `currentBrowsePath`, search from a leaf's track list still covers the parent subtree the user was browsing, not just that one leaf.
 - Search state (`isSearchActive`, `searchQuery`, `searchResults`) is ephemeral — not persisted to SharedPreferences — and playback already in progress continues uninterrupted while searching.
+
+### Favorites
+
+Tracks can be favorited via a star toggle on the Now Playing card (top-right; hollow `StarBorder` / filled yellow `Star`, same `Color(0xFFFFD600)` as the shuffle icon). Each favorite can carry a single-line free-text note:
+- `FavoritesStore` (`data/`): SharedPreferences-backed store (`favorites_store` prefs file), modeled on `ShuffleTracker`. Holds favoriteKey → note (`""` = no note). Favorites are keyed by `folderPath + "/" + displayName` — **not** the MediaStore content URI, because `_ID` values are not stable across rescans. Serialization uses ASCII record/unit separators (chars 30/31) with pure companion functions (`keyFor`, `splitKey`, `sanitizeNote`, `encode`, `decode`) kept Android-free for JVM unit testing (`FavoritesStoreCodecTest`). `sanitizeNote` strips separators and line breaks, so no escaping is needed.
+- `MusicPlayerUiState.favorites: Map<String, String>` mirrors the store; `isFavorite(track)` checks the current track. ViewModel functions: `toggleFavorite`, `removeFavorite`, `setFavoriteNote`, `resolveFavorites`, `playFavorites`.
+- `resolveFavorites()` maps stored keys back to `FavoriteItem(key, note, SingleTrackItem)` via `allFilesMap` + `findNodeAtPath`. Favorites whose files are missing (e.g. removed SD card) are skipped in display but retained in the store so they reappear after a rescan.
+- The About ("i") dialog has a "Favorites…" menu entry (localized `favorites_title`/`favorites_subtitle`) opening `FavoritesDialog` (`ui/components/FavoritesView.kt`): rows show art/title/artist plus the note in italics when present. **Tapping a row opens the single-line note editor** (`AlertDialog`, pre-filled); a `PlayArrow` icon plays the whole favorites list via `playFavorites` → `playAllSinglesFrom(..., playlistLabel = "Favorites")` (the optional label overrides the header text); the filled yellow star on a row unfavorites (deleting the note).
+- The whole Now Playing card is a clickable `Surface` that opens `TrackDetailsDialog` (interactive children — slider, star — consume their own touches). In the compact (landscape) layout the star must stay a real `Row` element, not a `Box` overlay — an overlaid `IconButton`'s 48dp minimum touch target sits on top of the title and swallows the taps that open details.
 
 ### Data Flow
 
@@ -119,11 +129,12 @@ Search is scoped to the folder subtree currently being browsed (`currentBrowsePa
   - `canNavigateUp`: true when not at tree root
   - `singlesCollection`: non-empty `List<SingleTrackItem>` when the current subtree has ≥ 5 single-track leaf folders; populated on every navigation
   - `isSearchActive`, `searchQuery`, `searchResults`: ephemeral song-search state, scoped to the current browse subtree (see "Song Search" above); not persisted
+  - `favorites`: favoriteKey → note map mirroring `FavoritesStore` (see "Favorites" above)
 - `CastUiState`: casting status, device name, connection state.
 - `PlaybackState` enum: IDLE, PLAYING, PAUSED, STOPPED, ERROR.
 - `activePlayer` property dynamically returns local or cast player based on `castState.isCasting`.
 - Position updates run on a coroutine job every 500ms during playback.
-- Persistence via two SharedPreferences files: `music_player_prefs` (folder path, browse path, track index, shuffle state) and `shuffle_tracker` (played indices set).
+- Persistence via three SharedPreferences files: `music_player_prefs` (folder path, browse path, track index, shuffle state), `shuffle_tracker` (played indices set), and `favorites_store` (favorite keys + notes).
 - Shuffle icon tint: `Color(0xFFFFD600)` (bright yellow) when enabled, `Color(0xFF616161)` (dark grey) when disabled.
 - Track list auto-scroll: uses `animateScrollToItem` only when the target is within 2 positions of the current viewport; uses instant `scrollToItem` for large jumps (shuffle) to avoid multi-pass layout jank.
 

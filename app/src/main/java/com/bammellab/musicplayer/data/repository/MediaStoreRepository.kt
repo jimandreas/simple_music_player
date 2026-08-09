@@ -3,6 +3,7 @@ package com.bammellab.musicplayer.data.repository
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Process
@@ -14,6 +15,7 @@ import com.bammellab.musicplayer.data.model.FolderNode
 import com.bammellab.musicplayer.data.model.MusicFolder
 import com.bammellab.musicplayer.data.model.SingleTrackItem
 import java.io.File
+import java.text.Normalizer
 
 class MediaStoreRepository(private val context: Context) {
 
@@ -64,12 +66,13 @@ class MediaStoreRepository(private val context: Context) {
             val albumColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
             val dataColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
+            var durationRecoveries = 0
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
                 val displayName = cursor.getString(displayNameColumn) ?: "Unknown"
                 val mimeType = cursor.getString(mimeTypeColumn) ?: "audio/*"
                 val size = cursor.getLong(sizeColumn)
-                val duration = cursor.getLong(durationColumn)
+                var duration = cursor.getLong(durationColumn)
                 val albumId = cursor.getLong(albumIdColumn)
                 val artist = cursor.getString(artistColumn) ?: ""
                 val album = cursor.getString(albumColumn) ?: ""
@@ -79,6 +82,16 @@ class MediaStoreRepository(private val context: Context) {
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     id
                 )
+
+                // MediaStore sometimes has no duration for a file its scanner couldn't
+                // parse (e.g. VBR MP3s without a Xing header). Those rows report 0 and
+                // give the UI a dead 00:00 seek bar, so recover the real value directly
+                // from the file — capped per scan so a library full of such rows can't
+                // stall loading.
+                if (duration <= 0 && durationRecoveries < MAX_DURATION_RECOVERIES) {
+                    durationRecoveries++
+                    duration = recoverDurationMs(contentUri)
+                }
 
                 val albumArtUri = if (albumId > 0) {
                     ContentUris.withAppendedId(
@@ -126,8 +139,24 @@ class MediaStoreRepository(private val context: Context) {
         return MediaStoreResult(folders, filesMap, folderTree)
     }
 
+    /**
+     * Files in the folder, sorted for display. When every file's name parses as
+     * "artist - album - song", sorts by artist then album then song rather than by raw
+     * filename, since folder order in that case is often just import/scan order.
+     */
     fun getFilesForFolder(folderPath: String, allFiles: Map<String, List<AudioFile>>): List<AudioFile> {
-        return allFiles[folderPath]?.sortedBy { it.displayName.lowercase() } ?: emptyList()
+        val files = allFiles[folderPath] ?: return emptyList()
+        return if (files.isNotEmpty() && files.all { it.isArtistAlbumSongFormat }) {
+            files.sortedWith(
+                compareBy(
+                    { it.displayArtist?.lowercase() ?: "" },
+                    { it.displayAlbum?.lowercase() ?: "" },
+                    { it.songTitle.lowercase() }
+                )
+            )
+        } else {
+            files.sortedBy { it.displayName.lowercase() }
+        }
     }
 
     /**
@@ -411,11 +440,45 @@ class MediaStoreRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Extract the duration straight from the audio file for rows where MediaStore
+     * reports none. Returns 0 if the file can't be parsed either.
+     */
+    private fun recoverDurationMs(uri: Uri): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+        } catch (e: Exception) {
+            0L
+        } finally {
+            try {
+                retriever.release()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+
     companion object {
+        private val COMBINING_MARKS = Regex("\\p{Mn}+")
+        // Upper bound on per-scan MediaMetadataRetriever duration recoveries
+        private const val MAX_DURATION_RECOVERIES = 50
+
+        /**
+         * Folds accented characters to their base form ("Ragús" -> "Ragus") by decomposing
+         * to NFD and stripping the combining marks, so search is accent-insensitive.
+         */
+        internal fun foldDiacritics(text: String): String =
+            Normalizer.normalize(text, Normalizer.Form.NFD).replace(COMBINING_MARKS, "")
+
         /** Pure string match used by [searchTracks] - kept Android-free so it's unit testable. */
-        internal fun matchesSearchQuery(displayName: String, artist: String, album: String, query: String): Boolean =
-            displayName.contains(query, ignoreCase = true) ||
-                artist.contains(query, ignoreCase = true) ||
-                album.contains(query, ignoreCase = true)
+        internal fun matchesSearchQuery(displayName: String, artist: String, album: String, query: String): Boolean {
+            val foldedQuery = foldDiacritics(query)
+            return foldDiacritics(displayName).contains(foldedQuery, ignoreCase = true) ||
+                foldDiacritics(artist).contains(foldedQuery, ignoreCase = true) ||
+                foldDiacritics(album).contains(foldedQuery, ignoreCase = true)
+        }
     }
 }
