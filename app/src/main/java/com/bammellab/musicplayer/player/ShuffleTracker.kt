@@ -19,12 +19,14 @@ class ShuffleTracker(context: Context) {
     }
 
     fun initialize(folderUri: Uri?, trackCount: Int) {
-        val folderString = folderUri?.toString()
+        initialize(folderUri?.toString(), trackCount)
+    }
 
-        // Reset if folder changed
-        if (folderString != currentFolderUri) {
+    fun initialize(folderKey: String?, trackCount: Int) {
+        // Reset if folder/playlist changed
+        if (folderKey != currentFolderUri) {
             reset()
-            currentFolderUri = folderString
+            currentFolderUri = folderKey
             totalTracks = trackCount
             saveState()
         } else {
@@ -42,13 +44,13 @@ class ShuffleTracker(context: Context) {
         }
     }
 
-    fun getNextUnplayedIndex(): Int? {
+    fun getNextUnplayedIndex(isEligible: (Int) -> Boolean = { true }): Int? {
         if (totalTracks == 0) return null
 
-        val unplayed = (0 until totalTracks).filter { it !in playedIndices }
+        val unplayed = (0 until totalTracks).filter { it !in playedIndices && isEligible(it) }
 
         return if (unplayed.isEmpty()) {
-            null // All tracks played
+            null // All eligible tracks played
         } else {
             unplayed.random()
         }

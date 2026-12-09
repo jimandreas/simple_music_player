@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +57,17 @@ fun NowPlayingView(
 ) {
     val albumArtSize: Dp = if (isCompact) 56.dp else 120.dp
     var showDetails by remember(currentTrack?.uri) { mutableStateOf(false) }
+    // Track drag state locally and commit onSeek only when the gesture finishes so
+    // dragging over Chromecast sends one seek RPC instead of dozens per second.
+    var isDragging by remember(currentTrack?.uri) { mutableStateOf(false) }
+    var dragPosition by remember(currentTrack?.uri) { mutableFloatStateOf(0f) }
+    val hasValidDuration = duration > 0
+    val displayedPosition = if (isDragging) dragPosition.toInt() else currentPosition
+    val sliderValue = if (hasValidDuration) {
+        (if (isDragging) dragPosition else currentPosition.toFloat()).coerceIn(0f, duration.toFloat())
+    } else {
+        0f
+    }
 
     if (showDetails && currentTrack != null) {
         TrackDetailsDialog(track = currentTrack, onDismiss = { showDetails = false })
@@ -107,10 +119,20 @@ fun NowPlayingView(
 
                     Spacer(modifier = Modifier.height(4.dp))
 
-                    val hasValidDuration = duration > 0
                     Slider(
-                        value = if (hasValidDuration) currentPosition.toFloat() else 0f,
-                        onValueChange = { if (hasValidDuration) onSeek(it.toInt()) },
+                        value = sliderValue,
+                        onValueChange = { newPos ->
+                            if (hasValidDuration) {
+                                isDragging = true
+                                dragPosition = newPos
+                            }
+                        },
+                        onValueChangeFinished = {
+                            if (hasValidDuration && isDragging) {
+                                isDragging = false
+                                onSeek(dragPosition.toInt())
+                            }
+                        },
                         valueRange = 0f..(if (hasValidDuration) duration.toFloat() else 1f),
                         enabled = hasValidDuration,
                         modifier = Modifier.fillMaxWidth(),
@@ -124,7 +146,7 @@ fun NowPlayingView(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = formatTime(currentPosition),
+                            text = formatTime(displayedPosition),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -178,10 +200,20 @@ fun NowPlayingView(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    val hasValidDuration = duration > 0
                     Slider(
-                        value = if (hasValidDuration) currentPosition.toFloat() else 0f,
-                        onValueChange = { if (hasValidDuration) onSeek(it.toInt()) },
+                        value = sliderValue,
+                        onValueChange = { newPos ->
+                            if (hasValidDuration) {
+                                isDragging = true
+                                dragPosition = newPos
+                            }
+                        },
+                        onValueChangeFinished = {
+                            if (hasValidDuration && isDragging) {
+                                isDragging = false
+                                onSeek(dragPosition.toInt())
+                            }
+                        },
                         valueRange = 0f..(if (hasValidDuration) duration.toFloat() else 1f),
                         enabled = hasValidDuration,
                         modifier = Modifier.fillMaxWidth(),
@@ -195,7 +227,7 @@ fun NowPlayingView(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = formatTime(currentPosition),
+                            text = formatTime(displayedPosition),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

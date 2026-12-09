@@ -2,6 +2,7 @@ package com.bammellab.musicplayer.cast
 
 import android.content.Context
 import android.util.Log
+import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.CastState
@@ -20,6 +21,7 @@ data class CastUiState(
     val isCasting: Boolean = false,
     val castDeviceName: String? = null,
     val isConnecting: Boolean = false,
+    val isSuspended: Boolean = false,
     val isVolumeControlSupported: Boolean = true
 )
 
@@ -30,8 +32,17 @@ class CastSessionManager(context: Context) {
 
     companion object {
         private const val TAG = "CastSessionManager"
+
+        private fun castStateName(state: Int): String = when (state) {
+            CastState.NO_DEVICES_AVAILABLE -> "NO_DEVICES_AVAILABLE"
+            CastState.NOT_CONNECTED -> "NOT_CONNECTED"
+            CastState.CONNECTING -> "CONNECTING"
+            CastState.CONNECTED -> "CONNECTED"
+            else -> "STATE($state)"
+        }
     }
 
+    private val appContext = context.applicationContext
     private val _castState = MutableStateFlow(CastUiState())
     val castState: StateFlow<CastUiState> = _castState.asStateFlow()
 
@@ -40,7 +51,7 @@ class CastSessionManager(context: Context) {
     private var currentSession: CastSession? = null
 
     private val castStateListener = CastStateListener { state ->
-        Log.d(TAG, "Cast state changed: $state")
+        Log.d(TAG, "Cast availability state changed: ${castStateName(state)} ($state)")
         _castState.value = _castState.value.copy(
             isCastAvailable = state != CastState.NO_DEVICES_AVAILABLE
         )
@@ -48,76 +59,92 @@ class CastSessionManager(context: Context) {
 
     private val sessionManagerListener = object : SessionManagerListener<CastSession> {
         override fun onSessionStarting(session: CastSession) {
-            Log.d(TAG, "Session starting")
-            _castState.value = _castState.value.copy(isConnecting = true)
+            Log.i(TAG, "onSessionStarting: device=${session.castDevice?.friendlyName}")
+            _castState.value = _castState.value.copy(isConnecting = true, isSuspended = false)
         }
 
         override fun onSessionStarted(session: CastSession, sessionId: String) {
-            Log.d(TAG, "Session started: $sessionId")
+            val volumeSupported = isSelectedRouteVolumeSupported()
+            Log.i(
+                TAG,
+                "onSessionStarted: sessionId=$sessionId device=${session.castDevice?.friendlyName} " +
+                    "volume=${session.volume} volumeSupported=$volumeSupported"
+            )
             currentSession = session
             _castState.value = _castState.value.copy(
                 isCasting = true,
                 isConnecting = false,
+                isSuspended = false,
                 castDeviceName = session.castDevice?.friendlyName,
-                isVolumeControlSupported = true
+                isVolumeControlSupported = volumeSupported
             )
         }
 
         override fun onSessionStartFailed(session: CastSession, error: Int) {
-            Log.e(TAG, "Session start failed: $error")
+            Log.e(TAG, "onSessionStartFailed: error=$error device=${session.castDevice?.friendlyName}")
             currentSession = null
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
+                isSuspended = false,
                 castDeviceName = null,
                 isVolumeControlSupported = true
             )
         }
 
         override fun onSessionEnding(session: CastSession) {
-            Log.d(TAG, "Session ending")
+            Log.i(TAG, "onSessionEnding: device=${session.castDevice?.friendlyName}")
         }
 
         override fun onSessionEnded(session: CastSession, error: Int) {
-            Log.d(TAG, "Session ended: $error")
+            Log.i(TAG, "onSessionEnded: error=$error device=${session.castDevice?.friendlyName}")
             currentSession = null
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
+                isSuspended = false,
                 castDeviceName = null,
                 isVolumeControlSupported = true
             )
         }
 
         override fun onSessionResuming(session: CastSession, sessionId: String) {
-            Log.d(TAG, "Session resuming: $sessionId")
+            Log.i(TAG, "onSessionResuming: sessionId=$sessionId device=${session.castDevice?.friendlyName}")
             _castState.value = _castState.value.copy(isConnecting = true)
         }
 
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
-            Log.d(TAG, "Session resumed, wasSuspended: $wasSuspended")
+            val volumeSupported = isSelectedRouteVolumeSupported()
+            Log.i(
+                TAG,
+                "onSessionResumed: wasSuspended=$wasSuspended device=${session.castDevice?.friendlyName} " +
+                    "volume=${session.volume} volumeSupported=$volumeSupported"
+            )
             currentSession = session
             _castState.value = _castState.value.copy(
                 isCasting = true,
                 isConnecting = false,
+                isSuspended = false,
                 castDeviceName = session.castDevice?.friendlyName,
-                isVolumeControlSupported = true
+                isVolumeControlSupported = volumeSupported
             )
         }
 
         override fun onSessionResumeFailed(session: CastSession, error: Int) {
-            Log.e(TAG, "Session resume failed: $error")
+            Log.e(TAG, "onSessionResumeFailed: error=$error device=${session.castDevice?.friendlyName}")
             currentSession = null
             _castState.value = _castState.value.copy(
                 isCasting = false,
                 isConnecting = false,
+                isSuspended = false,
                 castDeviceName = null,
                 isVolumeControlSupported = true
             )
         }
 
         override fun onSessionSuspended(session: CastSession, reason: Int) {
-            Log.d(TAG, "Session suspended: $reason")
+            Log.w(TAG, "onSessionSuspended: reason=$reason device=${session.castDevice?.friendlyName}")
+            _castState.value = _castState.value.copy(isSuspended = true)
         }
     }
 
@@ -132,16 +159,24 @@ class CastSessionManager(context: Context) {
 
             // Check for existing session
             sessionManager?.currentCastSession?.let { session ->
+                val volumeSupported = isSelectedRouteVolumeSupported()
+                Log.i(
+                    TAG,
+                    "Attached to existing Cast session: device=${session.castDevice?.friendlyName} " +
+                        "volumeSupported=$volumeSupported"
+                )
                 currentSession = session
                 _castState.value = _castState.value.copy(
                     isCasting = true,
+                    isSuspended = false,
                     castDeviceName = session.castDevice?.friendlyName,
-                    isVolumeControlSupported = true
+                    isVolumeControlSupported = volumeSupported
                 )
             }
 
             // Check initial cast availability
             castContext?.castState?.let { state ->
+                Log.d(TAG, "Initial Cast state: ${castStateName(state)} ($state)")
                 _castState.value = _castState.value.copy(
                     isCastAvailable = state != CastState.NO_DEVICES_AVAILABLE
                 )
@@ -152,12 +187,28 @@ class CastSessionManager(context: Context) {
     }
 
     /**
-     * The Cast SDK exposes no capability flag for device volume support, so this is
-     * set reactively: [CastRemotePlayer] calls it when session.setVolume() throws,
-     * which some fixed-volume/line-out Cast targets do.
+     * Checks whether the currently selected MediaRouter route reports fixed volume
+     * (e.g., HDMI-CEC / line-out Cast targets where the TV remote controls volume).
+     */
+    fun isSelectedRouteVolumeSupported(): Boolean {
+        return try {
+            val route = MediaRouter.getInstance(appContext).selectedRoute
+            val supported = route.volumeHandling != MediaRouter.RouteInfo.PLAYBACK_VOLUME_FIXED
+            Log.d(TAG, "Route '${route.name}' volumeHandling=${route.volumeHandling} supported=$supported")
+            supported
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to inspect MediaRouter volumeHandling", e)
+            true
+        }
+    }
+
+    /**
+     * Fallback when MediaRouter didn't flag fixed volume up front: [CastRemotePlayer]
+     * calls this if session.setVolume() throws.
      */
     fun reportVolumeControlUnsupported() {
         if (_castState.value.isVolumeControlSupported) {
+            Log.w(TAG, "Disabling Cast volume control (rejected by receiver)")
             _castState.value = _castState.value.copy(isVolumeControlSupported = false)
         }
     }
@@ -176,6 +227,7 @@ class CastSessionManager(context: Context) {
      * End the current cast session.
      */
     fun endSession() {
+        Log.i(TAG, "endSession() requested")
         sessionManager?.endCurrentSession(true)
     }
 
@@ -183,6 +235,7 @@ class CastSessionManager(context: Context) {
      * Clean up listeners when no longer needed.
      */
     fun release() {
+        Log.d(TAG, "release()")
         castContext?.removeCastStateListener(castStateListener)
         sessionManager?.removeSessionManagerListener(sessionManagerListener, CastSession::class.java)
     }

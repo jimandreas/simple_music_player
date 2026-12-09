@@ -14,5 +14,12 @@
     <string name="favorites_title">お気に入り…</string>
     <string name="favorites_subtitle">お気に入りの曲を表示して再生します。</string>
 
+    <!-- Cast foreground service notification -->
+    <string name="cast_notification_channel_name">Chromecastストリーミング</string>
+    <string name="cast_notification_channel_desc">キャスト中にローカル音楽のストリーミングを維持します</string>
+    <string name="cast_notification_title">%1$s にキャスト中</string>
+    <string name="cast_notification_title_generic">オーディオをキャスト中</string>
+    <string name="cast_notification_streaming">ローカル音楽をストリーミング中</string>
+
     <string name="about_description_text01">Simple Music Playerは、ローカルの音楽コレクションを再生するための軽量でオープンソースのAndroidアプリです。\n\n機能：\n• フォルダごとに音楽を閲覧\n• シャッフル再生\n• テレビにストリーミングするChromecastサポート\n• アルバムアート表示\n• Material Design 3インターフェース\n\nJetpack Composeで構築され、シンプルさと使いやすさを追求して設計されています。\n\nBammellabによって開発されました。</string>
 </resources>
