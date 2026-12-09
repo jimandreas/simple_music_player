@@ -3,7 +3,9 @@ package com.bammellab.musicplayer.viewmodel
 import android.app.Application
 import android.content.Context
 import android.media.AudioManager
+import android.util.Log
 import com.bammellab.musicplayer.cast.AudioStreamServer
+import com.bammellab.musicplayer.cast.CastKeepAliveService
 import com.bammellab.musicplayer.cast.CastRemotePlayer
 import com.bammellab.musicplayer.cast.CastSessionManager
 import com.bammellab.musicplayer.cast.CastUiState
@@ -155,11 +157,19 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     private var positionUpdateJob: Job? = null
     private var castStateObserverJob: Job? = null
     private var searchJob: Job? = null
+    private var consecutiveCastErrors: Int = 0
 
     init {
-        // Set completion listeners for both players
-        localPlayer.setOnCompletionListener { playNext() }
-        castPlayer.setOnCompletionListener { playNext() }
+        // Set completion and error listeners for players
+        localPlayer.setOnCompletionListener { playNext(reason = "local_completion") }
+        castPlayer.setOnCompletionListener { playNext(reason = "cast_completion") }
+        castPlayer.setOnErrorListener { reason -> handleCastError(reason) }
+        castPlayer.setOnPlaybackConfirmedListener {
+            if (consecutiveCastErrors > 0) {
+                Log.i(TAG, "Cast playback confirmed; resetting consecutiveCastErrors from $consecutiveCastErrors to 0")
+                consecutiveCastErrors = 0
+            }
+        }
 
         // Sync displayed volume with actual system music volume
         _uiState.value = _uiState.value.copy(
@@ -182,18 +192,43 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             // Deliberately starts false even if a session already exists, so the
             // first emission of an already-active session still starts the server.
             var wasCasting = false
+            var wasSuspended = false
             castState.collect { state ->
                 _uiState.value = _uiState.value.copy(
                     volumeControlEnabled = !state.isCasting || state.isVolumeControlSupported
                 )
                 if (state.isCasting && !wasCasting) {
+                    Log.i(TAG, "Cast connected: device=${state.castDeviceName} shuffleEnabled=${_uiState.value.shuffleEnabled}")
+                    consecutiveCastErrors = 0
                     startStreamServer()
+                    CastKeepAliveService.startOrUpdate(
+                        getApplication(),
+                        state.castDeviceName,
+                        _uiState.value.currentTrack?.songTitle
+                    )
+                    castPlayer.getSessionVolume()?.let { castVol ->
+                        _uiState.value = _uiState.value.copy(volume = castVol)
+                    }
                     transferPlaybackToCast()
+                } else if (state.isCasting && wasSuspended && !state.isSuspended) {
+                    Log.i(TAG, "Cast session resumed from suspension: device=${state.castDeviceName}")
+                    startStreamServer()
+                    CastKeepAliveService.startOrUpdate(
+                        getApplication(),
+                        state.castDeviceName,
+                        _uiState.value.currentTrack?.songTitle
+                    )
+                    castPlayer.keepAlive()
                 } else if (!state.isCasting && wasCasting) {
+                    Log.i(TAG, "Cast disconnected")
+                    consecutiveCastErrors = 0
                     transferPlaybackToLocal()
+                    CastKeepAliveService.stop(getApplication())
                     stopStreamServer()
+                    _uiState.value = _uiState.value.copy(volume = getSystemVolume())
                 }
                 wasCasting = state.isCasting
+                wasSuspended = state.isSuspended
             }
         }
     }
@@ -211,15 +246,21 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
         if (localState != PlaybackState.PLAYING && localState != PlaybackState.PAUSED) return
 
         val positionMs = localPlayer.currentPosition.value
+        Log.i(
+            TAG,
+            "transferPlaybackToCast: track=${track.displayName} localState=$localState pos=${positionMs}ms"
+        )
         localPlayer.release()
         castPlayer.playAudioFile(
             track,
             startPositionMs = positionMs.toLong(),
             autoPlay = localState == PlaybackState.PLAYING
         )
-        if (castState.value.isVolumeControlSupported) {
-            castPlayer.setVolume(_uiState.value.volume)
-        }
+        CastKeepAliveService.startOrUpdate(
+            getApplication(),
+            castState.value.castDeviceName,
+            track.songTitle
+        )
         if (localState == PlaybackState.PLAYING) {
             startPositionUpdates()
         } else {
@@ -238,6 +279,11 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     private fun transferPlaybackToLocal() {
         val castPlaybackState = castPlayer.playbackState.value
         val positionMs = castPlayer.currentPosition.value
+        Log.i(
+            TAG,
+            "transferPlaybackToLocal: castState=$castPlaybackState pos=${positionMs}ms " +
+                "track=${_uiState.value.currentTrack?.displayName}"
+        )
         castPlayer.release()
         stopPositionUpdates()
 
@@ -261,13 +307,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun startStreamServer() {
-        try {
-            if (!audioStreamServer.isAlive) {
-                audioStreamServer.start()
-            }
-        } catch (e: Exception) {
-            // Server may already be running
-        }
+        audioStreamServer.ensureStarted()
     }
 
     private fun stopStreamServer() {
@@ -303,6 +343,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
                 val savedFolderPath = getSavedFolderPath()
                 val savedBrowsePath = getSavedBrowsePath()
                 val savedShuffleState = getSavedShuffleState()
+                Log.i(TAG, "Loaded MediaStore: folders=${result.folders.size}, savedShuffle=$savedShuffleState, savedFolder=$savedFolderPath")
 
                 // Check if saved folder still exists (for playback)
                 val shouldRestoreFolder = savedFolderPath != null &&
@@ -381,7 +422,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             saveFolderPath(folder.path)
 
             // Initialize shuffle tracker for folder
-            shuffleTracker.initialize(null, files.size)
+            shuffleTracker.initialize(folder.path, files.size)
         }
     }
 
@@ -483,7 +524,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             saveFolderPath(node.path)
 
             // Initialize shuffle tracker for folder
-            shuffleTracker.initialize(null, files.size)
+            shuffleTracker.initialize(node.path, files.size)
         }
     }
 
@@ -571,7 +612,7 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
 
                         // Re-initialize shuffle tracker if needed
                         if (_uiState.value.shuffleEnabled) {
-                            shuffleTracker.initialize(null, files.size)
+                            shuffleTracker.initialize(existingFolder.path, files.size)
                         }
                     } else {
                         // Folder was removed - go back to folder browser at nearest valid parent
@@ -655,7 +696,8 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             if (currentState.currentBrowsePath != null) {
                 saveFolderPath(currentState.currentBrowsePath)
             }
-            shuffleTracker.initialize(null, files.size)
+            val playlistKey = "playlist:${playlistLabel ?: currentState.currentBrowsePath}"
+            shuffleTracker.initialize(playlistKey, files.size)
             playTrack(startIndex)
         }
     }
@@ -835,19 +877,38 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun playTrack(index: Int) {
+        playTrackInternal(index, resetErrorCount = true)
+    }
+
+    private fun playTrackInternal(index: Int, resetErrorCount: Boolean) {
         val files = _uiState.value.audioFiles
         if (index !in files.indices) return
+
+        if (resetErrorCount) {
+            consecutiveCastErrors = 0
+        }
 
         _uiState.value = _uiState.value.copy(currentTrackIndex = index)
 
         val audioFile = files[index]
+        val isCasting = castState.value.isCasting
+        Log.i(
+            TAG,
+            "playTrack: idx=$index/${files.size} track=${audioFile.displayName} " +
+                "playable=${audioFile.isPlayable} cast=$isCasting shuffle=${_uiState.value.shuffleEnabled}"
+        )
 
-        if (castState.value.isCasting) {
+        if (isCasting) {
             // Play on Chromecast. Silence the local player first — both players
             // must never sound at once (e.g. local playback that predates the
             // cast session connecting).
             localPlayer.release()
             castPlayer.playAudioFile(audioFile)
+            CastKeepAliveService.startOrUpdate(
+                getApplication(),
+                castState.value.castDeviceName,
+                audioFile.songTitle
+            )
         } else {
             // Play locally; MediaStore duration covers files where MediaPlayer
             // can't determine the duration itself.
@@ -859,11 +920,6 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
 
-        // For cast, apply stored volume to the Cast session.
-        // For local, volume is managed system-wide via AudioManager.
-        if (castState.value.isCasting && castState.value.isVolumeControlSupported) {
-            castPlayer.setVolume(_uiState.value.volume)
-        }
         startPositionUpdates()
 
         // Save last played track for persistence
@@ -872,6 +928,29 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
         // Mark track as played for shuffle tracking
         if (_uiState.value.shuffleEnabled) {
             shuffleTracker.markPlayed(index)
+        }
+    }
+
+    private fun handleCastError(reason: String) {
+        consecutiveCastErrors++
+        val state = _uiState.value
+        Log.e(
+            TAG,
+            "handleCastError #$consecutiveCastErrors/$MAX_CONSECUTIVE_CAST_ERRORS: " +
+                "idx=${state.currentTrackIndex} track=${state.currentTrack?.displayName} reason=$reason"
+        )
+
+        val hasOtherPlayableTracks = state.audioFiles.count { it.isPlayable } > 1
+        if (castState.value.isCasting &&
+            consecutiveCastErrors < MAX_CONSECUTIVE_CAST_ERRORS &&
+            hasOtherPlayableTracks
+        ) {
+            Log.w(TAG, "Auto-skipping to next track after transient Cast error")
+            playNext(reason = "cast_error_skip", resetErrorCount = false)
+        } else {
+            stopPositionUpdates()
+            _playbackState.value = PlaybackState.ERROR
+            _uiState.value = _uiState.value.copy(errorMessage = reason)
         }
     }
 
@@ -906,44 +985,83 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun playNext() {
+        playNext(reason = "user", resetErrorCount = true)
+    }
+
+    private fun playNext(reason: String, resetErrorCount: Boolean = true) {
         val files = _uiState.value.audioFiles
         if (files.isEmpty()) return
 
-        val nextIndex = if (_uiState.value.shuffleEnabled) {
-            // Check if all tracks have been played
-            if (shuffleTracker.isAllPlayed()) {
+        val currentIndex = _uiState.value.currentTrackIndex
+        val shuffleEnabled = _uiState.value.shuffleEnabled
+
+        val nextIndex = if (shuffleEnabled) {
+            val playableCandidate = shuffleTracker.getNextUnplayedIndex { files[it].isPlayable }
+            if (playableCandidate != null) {
+                playableCandidate
+            } else {
+                // All playable tracks have been played — start a fresh shuffle round
                 shuffleTracker.reset()
+                if (currentIndex in files.indices && files.count { it.isPlayable } > 1) {
+                    shuffleTracker.markPlayed(currentIndex)
+                }
+                shuffleTracker.getNextUnplayedIndex { files[it].isPlayable } ?: 0
             }
-            // Get next unplayed track
-            shuffleTracker.getNextUnplayedIndex() ?: 0
         } else {
-            (_uiState.value.currentTrackIndex + 1) % files.size
+            findNextPlayableSequentialIndex(files, currentIndex)
         }
 
-        playTrack(nextIndex)
+        Log.i(
+            TAG,
+            "playNext($reason): shuffle=$shuffleEnabled from=$currentIndex -> to=$nextIndex " +
+                "track=${files.getOrNull(nextIndex)?.displayName}"
+        )
+        playTrackInternal(nextIndex, resetErrorCount = resetErrorCount)
+    }
+
+    private fun findNextPlayableSequentialIndex(files: List<AudioFile>, currentIndex: Int): Int {
+        for (offset in 1..files.size) {
+            val candidate = (currentIndex + offset).mod(files.size)
+            if (files[candidate].isPlayable) return candidate
+        }
+        return (currentIndex + 1).mod(files.size)
     }
 
     fun playPrevious() {
         val files = _uiState.value.audioFiles
         if (files.isEmpty()) return
 
-        // Previous always goes sequentially (even in shuffle mode)
+        // Previous always goes sequentially (even in shuffle mode), skipping unplayable files
         val current = _uiState.value.currentTrackIndex
-        val prevIndex = if (current > 0) current - 1 else files.size - 1
+        var prevIndex = if (current > 0) current - 1 else files.size - 1
+        for (offset in 1..files.size) {
+            val candidate = (current - offset).mod(files.size)
+            if (files[candidate].isPlayable) {
+                prevIndex = candidate
+                break
+            }
+        }
 
+        Log.i(TAG, "playPrevious: from=$current -> to=$prevIndex track=${files[prevIndex].displayName}")
         playTrack(prevIndex)
     }
 
     fun toggleShuffle() {
         val newShuffleState = !_uiState.value.shuffleEnabled
+        Log.i(TAG, "toggleShuffle: ${_uiState.value.shuffleEnabled} -> $newShuffleState")
         _uiState.value = _uiState.value.copy(shuffleEnabled = newShuffleState)
 
         // Save shuffle state for persistence
         saveShuffleState(newShuffleState)
 
-        // Reset shuffle tracker when shuffle is turned on
+        // Reset shuffle tracker when shuffle is turned on, and mark the current track as played
+        // so it isn't immediately picked again on the very next track change.
         if (newShuffleState) {
             shuffleTracker.reset()
+            val currentIdx = _uiState.value.currentTrackIndex
+            if (currentIdx >= 0) {
+                shuffleTracker.markPlayed(currentIdx)
+            }
         }
     }
 
@@ -1005,15 +1123,28 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
             var keepAliveTick = 0
             while (isActive) {
                 // Update from active player
-                activePlayer.updateCurrentPosition()
-                _playbackState.value = activePlayer.playbackState.value
-                _currentPosition.value = activePlayer.currentPosition.value
-                _duration.value = activePlayer.duration.value
-                // Ping the Cast receiver every ~30 s to signal active playback and
-                // discourage the Google TV screensaver from covering the album art.
-                if (castState.value.isCasting && ++keepAliveTick >= 60) {
+                val player = activePlayer
+                player.updateCurrentPosition()
+                val state = player.playbackState.value
+                _playbackState.value = state
+                _currentPosition.value = player.currentPosition.value
+                _duration.value = player.duration.value
+
+                if (state == PlaybackState.ERROR) {
+                    Log.d(TAG, "Stopping position updates due to PlaybackState.ERROR")
+                    break
+                }
+
+                // Ping the Cast receiver every ~30 s only during active playback to signal
+                // activity and discourage the Google TV screensaver from covering the album art.
+                val castUi = castState.value
+                if (castUi.isCasting && !castUi.isSuspended && state == PlaybackState.PLAYING) {
+                    if (++keepAliveTick >= 60) {
+                        keepAliveTick = 0
+                        castPlayer.keepAlive()
+                    }
+                } else {
                     keepAliveTick = 0
-                    castPlayer.keepAlive()
                 }
                 delay(500)
             }
@@ -1032,10 +1163,13 @@ class MusicPlayerViewModel(application: Application) : AndroidViewModel(applicat
         localPlayer.release()
         castPlayer.release()
         castSessionManager.release()
+        CastKeepAliveService.stop(getApplication())
         stopStreamServer()
     }
 
     companion object {
+        private const val TAG = "MusicPlayerVM"
+        private const val MAX_CONSECUTIVE_CAST_ERRORS = 3
         private const val PREFS_NAME = "music_player_prefs"
         private const val KEY_FOLDER_PATH = "selected_folder_path"
         private const val KEY_LAST_TRACK_INDEX = "last_track_index"

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Allow cleartext HTTP so the Google Cast SDK's local notification bitmap fetcher
+  (FetchBitmapTaskImpl) can load album art from AudioStreamServer on the phone's
+  LAN IP (RFC 1918 addresses cannot be wildcarded via domain-config).
+  This app makes no external network requests.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

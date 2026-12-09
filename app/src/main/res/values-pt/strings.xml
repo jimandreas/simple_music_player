@@ -14,5 +14,12 @@
     <string name="favorites_title">Favoritos…</string>
     <string name="favorites_subtitle">Veja e toque suas faixas favoritas.</string>
 
+    <!-- Cast foreground service notification -->
+    <string name="cast_notification_channel_name">Transmissão Chromecast</string>
+    <string name="cast_notification_channel_desc">Mantém o streaming de áudio local ativo durante a transmissão</string>
+    <string name="cast_notification_title">Transmitindo para %1$s</string>
+    <string name="cast_notification_title_generic">Transmitindo áudio</string>
+    <string name="cast_notification_streaming">Transmitindo música local</string>
+
     <string name="about_description_text01">Simple Music Player é um aplicativo Android leve e de código aberto para reproduzir sua coleção de música local.\n\nRecursos:\n• Navegar música por pasta\n• Reprodução aleatória\n• Suporte a Chromecast para transmitir para sua TV\n• Exibição de capa do álbum\n• Interface Material Design 3\n\nConstruído com Jetpack Compose e projetado para simplicidade e facilidade de uso.\n\nDesenvolvido por Bammellab.</string>
 </resources>
